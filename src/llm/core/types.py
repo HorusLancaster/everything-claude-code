@@ -30,6 +30,10 @@ class Message:
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[ToolCall] | None = None
+    is_error: bool = False
+    # Response blocks exactly as the provider returned them, for providers that
+    # need them replayed unchanged. Not part of to_dict().
+    raw_content: list[Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"role": self.role.value, "content": self.content}
@@ -126,6 +130,7 @@ class LLMOutput:
     usage: dict[str, int] | None = None
     stop_reason: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    raw_content: list[Any] | None = None  # see Message.raw_content
 
     @property
     def has_tool_calls(self) -> bool:
