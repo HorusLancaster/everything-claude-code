@@ -25,6 +25,11 @@ logger = logging.getLogger(__name__)
 # to trusted logs only.
 GENERIC_TOOL_FAILURE = "Error executing {name}: tool failed"
 
+# Claude stop reasons that can leave a tool call incomplete: it must not run.
+_INTERRUPTED_STOP_REASONS = frozenset(
+    {"refusal", "max_tokens", "model_context_window_exceeded", "schema_enforcement_failed"}
+)
+
 
 def _generic_failure(tool_call: ToolCall) -> ToolResult:
     return ToolResult(
@@ -153,7 +158,7 @@ class ReActAgent:
                     stop_reason="provider_error",
                 )
 
-            if not output.has_tool_calls:
+            if not output.has_tool_calls or output.stop_reason in _INTERRUPTED_STOP_REASONS:
                 return output
 
             messages.append(
@@ -161,6 +166,7 @@ class ReActAgent:
                     role=Role.ASSISTANT,
                     content=output.content or "",
                     tool_calls=output.tool_calls,
+                    raw_content=output.raw_content,
                 )
             )
 
@@ -172,6 +178,7 @@ class ReActAgent:
                         role=Role.TOOL,
                         content=result.content,
                         tool_call_id=result.tool_call_id,
+                        is_error=result.is_error,
                     )
                 )
 

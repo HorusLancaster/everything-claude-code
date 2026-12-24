@@ -13,14 +13,70 @@ from llm.core.interface import (
     LLMProvider,
     RateLimitError,
 )
-from llm.core.types import LLMInput, LLMOutput, ModelInfo, ProviderType, Role, ToolCall
+from llm.core.types import (
+    LLMInput,
+    LLMOutput,
+    Message,
+    ModelInfo,
+    ProviderType,
+    Role,
+    ToolCall,
+)
 
 _DEFAULT_MODEL = "claude-sonnet-4-6"
-_OPUS_ADAPTIVE_ONLY_PREFIXES = ("claude-opus-4-7", "claude-opus-4-8")
+# These models run without thinking unless it is requested. Later ones (Opus 5
+# and up) think by default, so the parameter is left out for them.
+_EXPLICIT_ADAPTIVE_THINKING_PREFIXES = ("claude-opus-4-7", "claude-opus-4-8")
 
 
-def _uses_adaptive_thinking_only(model: str) -> bool:
-    return any(model.startswith(prefix) for prefix in _OPUS_ADAPTIVE_ONLY_PREFIXES)
+def _needs_explicit_adaptive_thinking(model: str) -> bool:
+    return model.startswith(_EXPLICIT_ADAPTIVE_THINKING_PREFIXES)
+
+
+def _assistant_content(msg: Message) -> str | list[Any]:
+    # Thinking blocks must go back unchanged, so prefer the original blocks.
+    if msg.raw_content:
+        return msg.raw_content
+    if not msg.tool_calls:
+        return msg.content
+    blocks: list[Any] = [{"type": "text", "text": msg.content}] if msg.content else []
+    blocks.extend(
+        {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.arguments}
+        for tc in msg.tool_calls
+    )
+    return blocks
+
+
+def _tool_result(msg: Message) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "type": "tool_result",
+        "tool_use_id": msg.tool_call_id,
+        "content": msg.content,
+    }
+    if msg.is_error:
+        block["is_error"] = True
+    return block
+
+
+def _to_api_messages(messages: list[Message]) -> list[dict[str, Any]]:
+    """Convert to Messages API shape; system messages are sent separately."""
+    result: list[dict[str, Any]] = []
+    previous_role: Role | None = None
+    for msg in messages:
+        if msg.role == Role.SYSTEM:
+            continue
+        if msg.role == Role.TOOL:
+            # All results of one assistant turn belong in a single user message.
+            if previous_role == Role.TOOL:
+                result[-1]["content"].append(_tool_result(msg))
+            else:
+                result.append({"role": "user", "content": [_tool_result(msg)]})
+        elif msg.role == Role.ASSISTANT:
+            result.append({"role": "assistant", "content": _assistant_content(msg)})
+        else:
+            result.append({"role": "user", "content": msg.content})
+        previous_role = msg.role
+    return result
 
 
 class ClaudeProvider(LLMProvider):
@@ -29,6 +85,14 @@ class ClaudeProvider(LLMProvider):
     def __init__(self, api_key: str | None = None, base_url: str | None = None) -> None:
         self.client = Anthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"), base_url=base_url)
         self._models = [
+            ModelInfo(
+                name="claude-opus-5-6",
+                provider=ProviderType.CLAUDE,
+                supports_tools=True,
+                supports_vision=True,
+                max_tokens=128_000,
+                context_window=1_000_000,
+            ),
             ModelInfo(
                 name="claude-opus-4-8",
                 provider=ProviderType.CLAUDE,
@@ -59,13 +123,10 @@ class ClaudeProvider(LLMProvider):
         try:
             model = input.model or _DEFAULT_MODEL
             system_parts = [msg.content for msg in input.messages if msg.role == Role.SYSTEM]
-            api_messages = [
-                msg.to_dict() for msg in input.messages if msg.role not in (Role.SYSTEM,)
-            ]
 
             params: dict[str, Any] = {
                 "model": model,
-                "messages": api_messages,
+                "messages": _to_api_messages(input.messages),
                 "max_tokens": input.max_tokens if input.max_tokens else 16000,
             }
             if system_parts:
@@ -78,9 +139,9 @@ class ClaudeProvider(LLMProvider):
                 ]
             if input.tools:
                 params["tools"] = [tool.to_anthropic_tool() for tool in input.tools]
-            if not _uses_adaptive_thinking_only(model):
-                params["temperature"] = input.temperature
-            if _uses_adaptive_thinking_only(model):
+            # input.temperature is not forwarded: current Anthropic SDKs have no
+            # sampling arguments, and API version 2026-10-21 rejects them.
+            if _needs_explicit_adaptive_thinking(model):
                 params["thinking"] = {"type": "adaptive"}
 
             response = self.client.messages.create(**params)
@@ -121,6 +182,7 @@ class ClaudeProvider(LLMProvider):
                     "cache_read_input_tokens": getattr(response.usage, "cache_read_input_tokens", 0),
                 },
                 stop_reason=response.stop_reason,
+                raw_content=list(response.content or []) or None,
             )
         except Exception as e:
             msg = str(e)
